@@ -136,13 +136,17 @@
 		},
 
 		getScale: function(izoom){
-			if (izoom>=0){
-				return this._scales[izoom]
-			}
-			return this._scales[0] / Math.pow(2, Math.abs(izoom))
-		},
+                        if (izoom < 0) {
+                                return this._scales[0] / Math.pow(2, Math.abs(izoom));
+                        }
+                        var lastZoom = this._scales.length - 1;
+                        if (izoom > lastZoom) {
+                                return this._scales[lastZoom] * Math.pow(2, izoom - lastZoom);
+                        }
+                        return this._scales[izoom];
+                },
 
-		zoom: function(scale) {
+                zoom: function(scale) {
 			// Below the first entry of _scales the ladder is synthetic (see getScale): each
 			// negative zoom level halves the base scale. Invert that here rather than falling
 			// through to _closestElement, which would find nothing and return -Infinity.
@@ -160,7 +164,13 @@
 				return (scale - downNegScale) / (nextNegScale - downNegScale) + downNegZoom;
 			}
 
-			// Find closest number in this._scales, down
+			// Extend the scale ladder above the highest defined zoom level.
+                        var lastZoom = this._scales.length - 1;
+                        if (scale > this._scales[lastZoom]) {
+                                return lastZoom + Math.log(scale / this._scales[lastZoom]) / Math.LN2;
+                        }
+
+                        // Find closest number in this._scales, down
 			var downScale = this._closestElement(this._scales, scale),
 				downZoom = this._scales.indexOf(downScale),
 				nextScale,

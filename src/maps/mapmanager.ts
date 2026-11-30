@@ -528,12 +528,15 @@ export class OSPowerBIMapManager {
           if (fitZoom !== undefined && Number.isFinite(fitZoom)) {
             const configuredMaxZoom = this.map?.getMaxZoom() ?? Infinity;
             const maxZoom = Number.isNaN(configuredMaxZoom) ? Infinity : configuredMaxZoom;
-            const targetZoom = Math.min(fitZoom + 1.5, maxZoom);
+            const targetZoom = Math.min(fitZoom, maxZoom);
             this.map?.flyTo(targetBounds.getCenter(), targetZoom, { animate: true });
             return;
           }
         }
-        this.map?.flyToBounds(targetBounds, { animate: true, padding: [24, 24] });
+        const fitZoom = this.map?.getBoundsZoom(targetBounds, false, L.point(24, 24));
+        if (fitZoom !== undefined && Number.isFinite(fitZoom)) {
+          this.map?.flyTo(targetBounds.getCenter(), fitZoom, { animate: true });
+        }
       });
     }
   }
@@ -1380,11 +1383,20 @@ export class OSPowerBIMapManager {
         click: async function (e) {
           if (feature.selectionHandle) {
             const wasSelected = feature.isSelected;
+            let selectedFeatureCount = 0;
+            const countSelected = (candidateLayer: any) => {
+              if (candidateLayer.feature instanceof OSMapsGeoJson &&
+                  candidateLayer.feature.isSelected) {
+                selectedFeatureCount++;
+              }
+            };
+            this.leafletPointsLayer?.eachLayer(countSelected);
+            this.leafletFeaturesLayer?.eachLayer(countSelected);
 
             // Reset existing map highlighting.
             await this.clearMapSelection(false);
 
-            if (wasSelected) {
+            if (wasSelected && selectedFeatureCount === 1) {
               // Clicking the selected feature again clears selection and closes its popup.
               await this.hostVisual.applySelection([]);
               this.updateSelection([]);
