@@ -71,6 +71,12 @@ export class OSPowerBIMapManager {
   private readonly NARROWED_ZOOM_LEVELS = 1.5;
   /** Set while we move the map ourselves, so the resulting leaflet events aren't read as a user gesture. */
   private suppressMoveTracking: boolean = false;
+  /** Original map view retained while a selection is active, including when that selection is replaced. */
+  private selectionView: { center: L.LatLng; zoom: number } | null = null;
+  /** Tracks the end of an animated selection move so it is not recorded as manual navigation. */
+  private selectionMoveEndHandler: LeafletEventHandlerFn | null = null;
+  private selectionMoveTimeout: NodeJS.Timeout | null = null;
+  private selectionMoveId: number = 0;
   /** Whether the active base layer is Map Off, which has no tile zoom restriction. */
   private isMapOff: boolean = false;
   private zoomToDataControl: L.Control;
@@ -387,6 +393,165 @@ export class OSPowerBIMapManager {
    * @param bounds The bounds to zoom to.
    * @returns True if the map was moved.
    */
+  /**
+   * Saves the view from before the first selection. Replacing a selection must not overwrite it.
+   */
+  private saveSelectionView(): void {
+    if (!this.map || this.selectionView) return;
+    const zoom = this.map.getZoom();
+    if (!Number.isFinite(zoom)) return;
+    this.selectionView = { center: this.map.getCenter(), zoom };
+  }
+
+  /**
+   * Runs an animated selection-related map move without recording its Leaflet events as user navigation.
+   */
+  private animateSelectionMove(move: () => void, onComplete?: () => void): boolean {
+    if (!this.map) return false;
+    const map = this.map;
+    const moveId = ++this.selectionMoveId;
+
+    if (this.selectionMoveTimeout) clearTimeout(this.selectionMoveTimeout);
+    if (this.selectionMoveEndHandler) {
+      map.off("moveend", this.selectionMoveEndHandler);
+    }
+
+    this.suppressMoveTracking = true;
+    const finish = () => {
+      if (moveId !== this.selectionMoveId) return;
+      if (this.selectionMoveEndHandler) {
+        map.off("moveend", this.selectionMoveEndHandler);
+      }
+      this.selectionMoveEndHandler = null;
+      if (this.selectionMoveTimeout !== null) clearTimeout(this.selectionMoveTimeout);
+      this.selectionMoveTimeout = null;
+      this.suppressMoveTracking = false;
+      onComplete?.();
+    };
+    const onMoveEnd: LeafletEventHandlerFn = () => {
+      finish();
+    };
+
+    this.selectionMoveEndHandler = onMoveEnd;
+    map.once("moveend", onMoveEnd);
+    const checkAnimationFallback = () => {
+      const leafletMap = map as any;
+      const isAnimating =
+        leafletMap._animatingZoom === true ||
+        leafletMap._panAnim?._inProgress === true;
+
+      if (isAnimating) {
+        this.selectionMoveTimeout = setTimeout(checkAnimationFallback, 250);
+        return;
+      }
+
+      this.selectionMoveTimeout = null;
+    };
+
+    this.selectionMoveTimeout = setTimeout(checkAnimationFallback, 2500);
+
+    try {
+      move();
+      return true;
+    } catch (error) {
+      finish();
+      return false;
+    }
+  }
+
+  /**
+   * Zooms to the rendered layers belonging to the selected Power BI features.
+   * A single point is centred and enlarged by four zoom levels; other selections fit their combined bounds.
+   */
+  private zoomToSelection(features: OSMapsGeoJson[], clickedPoint?: L.LatLng): void {
+    if (!this.map || features.length === 0) return;
+
+    const selectedHandles = features
+      .map(feature => feature.selectionHandle)
+      .filter((handle): handle is ISelectionId => handle !== null && handle !== undefined);
+    if (selectedHandles.length === 0) return;
+
+    let combinedBounds: L.LatLngBounds | null = null;
+    let matchingPoint: L.LatLng | null = clickedPoint || null;
+    let matchingPointCount = 0;
+
+    const collectLayer = (layer: any) => {
+      if (!(layer.feature instanceof OSMapsGeoJson) || !layer.feature.selectionHandle) return;
+      const layerFeature = layer.feature as OSMapsGeoJson;
+      const isSelected = selectedHandles.some(handle =>
+        (layerFeature.selectionHandle as unknown as powerbi.visuals.ISelectionId)
+          .equals(handle as unknown as powerbi.visuals.ISelectionId)
+      );
+      if (!isSelected) return;
+
+      if (typeof layer.getLatLng === "function") {
+        matchingPointCount++;
+        if (!matchingPoint) matchingPoint = layer.getLatLng();
+      }
+
+      if (typeof layer.getBounds === "function") {
+        const layerBounds = layer.getBounds();
+        if (layerBounds?.isValid()) {
+          combinedBounds = combinedBounds
+            ? combinedBounds.extend(layerBounds)
+            : L.latLngBounds(layerBounds.getSouthWest(), layerBounds.getNorthEast());
+        }
+      }
+    };
+
+    this.leafletPointsLayer?.eachLayer(collectLayer);
+    this.leafletFeaturesLayer?.eachLayer(collectLayer);
+
+    const isSinglePoint = features.length === 1 && features[0].isPoint
+      && (clickedPoint !== undefined || matchingPointCount === 1);
+
+    if (isSinglePoint && matchingPoint) {
+      const currentZoom = this.map.getZoom();
+      if (!Number.isFinite(currentZoom)) return;
+      const configuredMaxZoom = this.map.getMaxZoom();
+      const maxZoom = Number.isNaN(configuredMaxZoom) ? Infinity : configuredMaxZoom;
+      const targetZoom = Math.min(currentZoom + 4, maxZoom);
+      const targetPoint = matchingPoint;
+      this.saveSelectionView();
+      this.animateSelectionMove(() => {
+        this.map?.flyTo(targetPoint, targetZoom, { animate: true });
+      });
+      return;
+    }
+
+    if (combinedBounds?.isValid()) {
+      const targetBounds = combinedBounds;
+      this.saveSelectionView();
+      this.animateSelectionMove(() => {
+        if (features.length === 1) {
+          const fitZoom = this.map?.getBoundsZoom(targetBounds, false, L.point(24, 24));
+          if (fitZoom !== undefined && Number.isFinite(fitZoom)) {
+            const configuredMaxZoom = this.map?.getMaxZoom() ?? Infinity;
+            const maxZoom = Number.isNaN(configuredMaxZoom) ? Infinity : configuredMaxZoom;
+            const targetZoom = Math.min(fitZoom + 1.5, maxZoom);
+            this.map?.flyTo(targetBounds.getCenter(), targetZoom, { animate: true });
+            return;
+          }
+        }
+        this.map?.flyToBounds(targetBounds, { animate: true, padding: [24, 24] });
+      });
+    }
+  }
+
+  /**
+   * Animates back to the view captured before the first active selection.
+   * The saved view remains available until the restoration animation completes.
+   */
+  private restoreSelectionView(): void {
+    if (!this.map || !this.selectionView) return;
+    const savedView = this.selectionView;
+    this.animateSelectionMove(() => {
+      this.map?.flyTo(savedView.center, savedView.zoom, { animate: true });
+    }, () => {
+      if (this.selectionView === savedView) this.selectionView = null;
+    });
+  }
+
   zoomMapToBounds(bounds:L.LatLngBounds): boolean {
     if (!this.map || !bounds) { return false; }
     this.suppressMoveTracking = true;
@@ -790,6 +955,10 @@ export class OSPowerBIMapManager {
 
     await this.clearMapSelection(false);
 
+    // Close the previous feature popup before marking the new selection.
+    // Its remove handler must not mistake the new selection for the old one.
+    this.map?.closePopup();
+
     this.map?.eachLayer((layer: any) => {
       if (!(layer.feature instanceof OSMapsGeoJson)) return;
 
@@ -811,8 +980,11 @@ export class OSPowerBIMapManager {
 
     if (selectedFeatures.length === 0) {
       this.UIManager.CloseSelectionPopup();
+      this.restoreSelectionView();
       return;
     }
+
+    this.zoomToSelection(selectedFeatures);
 
     const hideDefaultFields = this.settings.mapSettingsCard.hideDefaultPopupFields;
 
@@ -990,7 +1162,6 @@ export class OSPowerBIMapManager {
       });
     };
 
-    this.map?.closePopup();
     const content = this.UIManager.ShowSelectionPopup("");
     renderContent(content);
   }
@@ -1015,6 +1186,7 @@ export class OSPowerBIMapManager {
     if (propagateToPowerBI) {
       this.UIManager.CloseSelectionPopup();
       await this.hostVisual.applySelection([]);
+      this.restoreSelectionView();
     }
   }
 
@@ -1217,6 +1389,7 @@ export class OSPowerBIMapManager {
               await this.hostVisual.applySelection([]);
               this.updateSelection([]);
               this.map?.closePopup();
+              this.restoreSelectionView();
               return;
             } else {
               // Select and highlight the newly clicked feature.
@@ -1227,6 +1400,7 @@ export class OSPowerBIMapManager {
               });
               await this.hostVisual.applySelection([feature.selectionHandle]);
               this.updateSelection([feature.selectionHandle]);
+              this.zoomToSelection([feature], e.latlng);
             }
           }
           // On click, we want to show a popup with content from all features at the clicked point, not just the top one, 

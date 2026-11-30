@@ -548,7 +548,6 @@ export class OSPowerBIUIManager {
     }
     else{
       this.mapManager.toggleLasso(true);
-      this.mapManager.clearMapSelection(true);
     }
   }
 
